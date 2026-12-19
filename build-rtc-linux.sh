@@ -41,6 +41,7 @@ chmod +x "$work/php-dev/bin/php-config" "$work/php-dev/bin/phpize"
 git clone -q "$EXT_RTC_REPOSITORY" "$work/ext-rtc"
 git -C "$work/ext-rtc" checkout -q --detach "$EXT_RTC_COMMIT"
 test "$(git -C "$work/ext-rtc" rev-parse HEAD)" = "$EXT_RTC_COMMIT"
+git -C "$work/ext-rtc" apply "$root/patches/ext-rtc-activity.patch"
 # ext-rtc builds and verifies its pinned openssl and libdatachannel itself
 bash "$work/ext-rtc/scripts/build-openssl.sh"
 PKG_CONFIG_PATH="$work/ext-rtc/.build/openssl/lib/pkgconfig" bash "$work/ext-rtc/scripts/build-linux.sh" \
@@ -75,6 +76,9 @@ esac
 run_php -c "$ini" -r '
 if(!extension_loaded("rtc") || extension_loaded("webrtc") || \amber\rtc\RtcRuntime::getApiVersion() !== 1){fwrite(STDERR, "ext-rtc is not usable\n"); exit(1);}
 if(OPENSSL_VERSION_NUMBER < 0x30500000){fwrite(STDERR, OPENSSL_VERSION_TEXT . " predates the openssl 3.5 build of libdatachannel\n"); exit(1);}
+$sequence = \amber\rtc\RtcRuntime::activitySequence();
+\amber\rtc\RtcRuntime::notifyActivity();
+if (!\amber\rtc\RtcRuntime::waitForActivity($sequence, 0) || \amber\rtc\RtcRuntime::waitForActivity(\amber\rtc\RtcRuntime::activitySequence(), 0)) {exit(1);}
 echo "ext-rtc ", phpversion("rtc"), " with ", OPENSSL_VERSION_TEXT, "\n";
 '
 rm -rf "$work"

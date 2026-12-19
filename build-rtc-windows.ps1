@@ -27,6 +27,8 @@ git clone -q $EXT_RTC_REPOSITORY $extRtc
 if ($LASTEXITCODE -ne 0) { throw 'cannot clone ext-rtc' }
 git -C $extRtc checkout -q --detach $EXT_RTC_COMMIT
 if ($LASTEXITCODE -ne 0 -or (git -C $extRtc rev-parse HEAD).Trim() -ne $EXT_RTC_COMMIT) { throw 'ext-rtc revision mismatch' }
+git -C $extRtc apply (Join-Path $root 'patches\ext-rtc-activity.patch')
+if ($LASTEXITCODE -ne 0) { throw 'ext-rtc activity patch failed' }
 
 #ext-rtc builds the same php release with its pinned openssl and libdatachannel and checks the result itself
 $build = Join-Path $extRtc ".build\windows\$phpVersion"
@@ -65,6 +67,9 @@ try {
     $check = & $phpExe -c $phpIni -r 'if(!extension_loaded(''rtc'') || extension_loaded(''webrtc'') || \amber\rtc\RtcRuntime::getApiVersion() !== 1){echo ''ext-rtc is not usable''; exit(1);} if(OPENSSL_VERSION_NUMBER < 0x30500000){echo OPENSSL_VERSION_TEXT, '' predates openssl 3.5''; exit(1);} echo ''ext-rtc '', phpversion(''rtc''), '' with '', OPENSSL_VERSION_TEXT;' 2>&1
     if ($LASTEXITCODE -ne 0) { throw ($check -join "`n") }
     Write-Output $check
+
+    $wakeCheck = & $phpExe -c $phpIni -r 'use amber\rtc\RtcRuntime as R; $sequence=R::activitySequence(); R::notifyActivity(); if (!R::waitForActivity($sequence, 0) || R::waitForActivity(R::activitySequence(), 0)) { exit(1); }' 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "ext-rtc activity wakeup failed $wakeCheck" }
 } finally {
     Pop-Location
 }

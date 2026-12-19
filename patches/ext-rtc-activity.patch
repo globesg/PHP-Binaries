@@ -1,0 +1,175 @@
+diff --git a/src/channel/channel.cpp b/src/channel/channel.cpp
+index f113572..438af3d 100644
+--- a/src/channel/channel.cpp
++++ b/src/channel/channel.cpp
+@@ -114,6 +114,7 @@ std::shared_ptr<Channel> Channel::attach(const std::shared_ptr<Peer>& peer,
+ 			if(auto c = weak.lock()){
+ 				if(!c->closed){
+ 					c->opened = true;
++					notify_activity();
+ 				}
+ 			}
+ 		});
+@@ -121,6 +122,7 @@ std::shared_ptr<Channel> Channel::attach(const std::shared_ptr<Peer>& peer,
+ 			if(auto c = weak.lock()){
+ 				c->observe_closed();
+ 				c->closeRequested = true;
++				notify_activity();
+ 				if(auto p = c->parent.lock()){ schedule(p); }
+ 			}
+ 		});
+@@ -128,6 +130,7 @@ std::shared_ptr<Channel> Channel::attach(const std::shared_ptr<Peer>& peer,
+ 			if(auto c = weak.lock()){
+ 				c->observe_closed();
+ 				c->closeRequested = true;
++				notify_activity();
+ 				if(auto p = c->parent.lock()){ schedule(p); }
+ 			}
+ 		});
+diff --git a/src/channel/receive.cpp b/src/channel/receive.cpp
+index bbe8bfa..1f05638 100644
+--- a/src/channel/receive.cpp
++++ b/src/channel/receive.cpp
+@@ -55,6 +55,8 @@ void Channel::incoming(std::string_view payload) noexcept {
+ 			}
+ 		}
+ 	}
++	// Publish the wakeup only after releasing the queue lock.
++	notify_activity();
+ 	if(closeRequested){
+ 		if(auto p = parent.lock()){ schedule(p); }
+ 	}
+diff --git a/src/core/dispatcher.cpp b/src/core/dispatcher.cpp
+index cc4ad9f..2dd1407 100644
+--- a/src/core/dispatcher.cpp
++++ b/src/core/dispatcher.cpp
+@@ -16,9 +16,36 @@
+ #include "dispatcher.h"
+ #include "../channel/channel.h"
+ #include <condition_variable>
++#include <mutex>
+ #include <thread>
+ 
+ namespace amber::rtc {
++namespace {
++// Native callbacks cannot enter the Zend VM. Wake the PHP thread that owns
++// the channels instead. A generation closes the race between drain and wait.
++std::mutex activity_mutex;
++std::condition_variable activity_ready;
++std::uint64_t activity_id = 0;
++}
++
++std::uint64_t activity_sequence() noexcept {
++	std::lock_guard lock(activity_mutex);
++	return activity_id;
++}
++
++void notify_activity() noexcept {
++	{
++		std::lock_guard lock(activity_mutex);
++		++activity_id;
++	}
++	activity_ready.notify_all();
++}
++
++bool wait_for_activity(std::uint64_t observed, std::chrono::milliseconds timeout){
++	std::unique_lock lock(activity_mutex);
++	return activity_ready.wait_for(lock, timeout, [observed]{ return activity_id != observed; });
++}
++
+ namespace {
+ class Dispatcher{
+ 	std::mutex mutex;
+diff --git a/src/core/dispatcher.h b/src/core/dispatcher.h
+index 70ff348..1b04afc 100644
+--- a/src/core/dispatcher.h
++++ b/src/core/dispatcher.h
+@@ -17,9 +17,13 @@
+ 
+ #include <memory>
+ #include <chrono>
++#include <cstdint>
+ 
+ namespace amber::rtc {
+ struct Peer;
++std::uint64_t activity_sequence() noexcept;
++void notify_activity() noexcept;
++bool wait_for_activity(std::uint64_t observed, std::chrono::milliseconds timeout);
+ void start_dispatcher();
+ void stop_dispatcher() noexcept;
+ void schedule(const std::shared_ptr<Peer>& peer) noexcept;
+diff --git a/src/zend/runtime.cpp b/src/zend/runtime.cpp
+index 45bde6f..2e20830 100644
+--- a/src/zend/runtime.cpp
++++ b/src/zend/runtime.cpp
+@@ -21,6 +21,7 @@
+ #include "runtime.h"
+ #include "../peer/peer.h"
+ #include "../channel/channel.h"
++#include "../core/dispatcher.h"
+ 
+ namespace amber::rtc {
+ 
+@@ -34,6 +35,38 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_rtc_array, 0, 0, IS_ARRAY, 0)
+ ZEND_END_ARG_INFO()
+ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_rtc_void, 0, 0, IS_VOID, 0)
+ ZEND_END_ARG_INFO()
++ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_rtc_wait, 0, 2, _IS_BOOL, 0)
++	ZEND_ARG_TYPE_INFO(0, observed, IS_LONG, 0)
++	ZEND_ARG_TYPE_INFO(0, timeoutMs, IS_LONG, 0)
++ZEND_END_ARG_INFO()
++
++PHP_METHOD(RtcRuntime, activitySequence){
++	ZEND_PARSE_PARAMETERS_NONE();
++	RETURN_LONG(static_cast<zend_long>(activity_sequence()));
++}
++
++PHP_METHOD(RtcRuntime, notifyActivity){
++	ZEND_PARSE_PARAMETERS_NONE();
++	notify_activity();
++}
++
++PHP_METHOD(RtcRuntime, waitForActivity){
++	zend_long observed, timeout;
++	ZEND_PARSE_PARAMETERS_START(2, 2)
++		Z_PARAM_LONG(observed)
++		Z_PARAM_LONG(timeout)
++	ZEND_PARSE_PARAMETERS_END();
++	if(timeout < 0 || timeout > 1000){
++		zend_argument_value_error(2, "must be between 0 and 1000 milliseconds");
++		RETURN_THROWS();
++	}
++	try{
++		RETURN_BOOL(wait_for_activity(static_cast<std::uint64_t>(observed), std::chrono::milliseconds(timeout)));
++	}catch(...){
++		zend_throw_error(nullptr, "Native RTC activity wait failed");
++		RETURN_THROWS();
++	}
++}
+ 
+ PHP_METHOD(RtcRuntime, __construct){
+ 	ZEND_PARSE_PARAMETERS_NONE();
+@@ -82,6 +115,9 @@ static const zend_function_entry runtime_methods[] = {
+ 	PHP_ME(RtcRuntime, getApiVersion, arginfo_rtc_int, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+ 	PHP_ME(RtcRuntime, getCapabilities, arginfo_rtc_array, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+ 	PHP_ME(RtcRuntime, getStats, arginfo_rtc_array, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
++	PHP_ME(RtcRuntime, activitySequence, arginfo_rtc_int, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
++	PHP_ME(RtcRuntime, notifyActivity, arginfo_rtc_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
++	PHP_ME(RtcRuntime, waitForActivity, arginfo_rtc_wait, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+ 	PHP_FE_END
+ };
+ 
+diff --git a/stubs/runtime.stub.php b/stubs/runtime.stub.php
+index 884f105..2413938 100644
+--- a/stubs/runtime.stub.php
++++ b/stubs/runtime.stub.php
+@@ -23,6 +23,9 @@ final class RtcRuntime{
+ 	private function __clone(){}
+ 	public static function getVersion() : string{ throw new \LogicException('Contract stub only'); }
+ 	public static function getApiVersion() : int{ throw new \LogicException('Contract stub only'); }
++	public static function activitySequence() : int{ throw new \LogicException('Contract stub only'); }
++	public static function notifyActivity() : void{ throw new \LogicException('Contract stub only'); }
++	public static function waitForActivity(int $observed, int $timeoutMs) : bool{ throw new \LogicException('Contract stub only'); }
+ 	/** @return array{nativeBootstrap: bool, peerConnection: bool, dataChannels: bool, trickleIce: bool, observedRemoteFingerprint: bool, media: bool} */
+ 	public static function getCapabilities() : array{ throw new \LogicException('Contract stub only'); }
+ 	/** @return array{activePeers: int, activeChannels: int, managedBufferBytes: int, receiveOverflowCount: int, sendRejectedCount: int} */
